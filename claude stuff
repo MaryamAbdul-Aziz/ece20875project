@@ -1,0 +1,125 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+# ----------------- settings -----------------
+FEATURES = ["fracComp", "fracPlayed", "fracSpent",
+            "numPaused", "avgPBR", "stdPBR", "numRWs", "numFFs"]
+TARGET = "s"
+MIN_ROWS = 5
+N_PERM = 2000
+ALPHA = 0.05
+rng = np.random.default_rng(0)
+
+# ----------------- load data -----------------
+# Change this line to match your file (use sep="\t" for a .tsv)
+clean_data = pd.read_csv("clean_data.csv")
+
+# Safety: keep only users with at least MIN_ROWS complete rows
+clean_data = clean_data.dropna(subset=FEATURES + [TARGET])
+counts = clean_data["userID"].value_counts()
+clean_data = clean_data[clean_data["userID"].isin(counts[counts >= MIN_ROWS].index)]
+
+
+def rank_corr(Xr, Yr):
+    """Pearson correlation of ranked data = Spearman.
+    Xr: (n, k) ranked features, Yr: (n, P) ranked targets (P can be 1).
+    Returns a (k, P) matrix. Constant columns give NaN."""
+    Xc = Xr - Xr.mean(axis=0)
+    Yc = Yr - Yr.mean(axis=0)
+    sx = np.sqrt((Xc ** 2).sum(axis=0))
+    sy = np.sqrt((Yc ** 2).sum(axis=0))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return (Xc.T @ Yc) / (sx[:, None] * sy[None, :])
+
+
+# ----------------- per-student analysis -----------------
+rows = []
+for uid, g in clean_data.groupby("userID"):
+    n = len(g)
+    y = g[TARGET].to_numpy()
+    if np.ptp(y) == 0:                 # score never changes -> nothing to predict
+        continue
+
+    Xr = g[FEATURES].rank().to_numpy()                 # ranks of each feature
+    yr = pd.Series(y).rank().to_numpy()[:, None]       # ranks of the score
+
+    rho = rank_corr(Xr, yr)[:, 0]                      # one rho per feature
+    if np.all(np.isnan(rho)):
+        continue
+
+    best_idx = np.nanargmax(np.abs(rho))
+    best_abs = np.abs(rho[best_idx])
+
+    # Permutation test on the STRONGEST |rho| across features
+    perms = np.stack([rng.permutation(yr[:, 0]) for _ in range(N_PERM)], axis=1)
+    null = np.abs(rank_corr(Xr, perms))                # (k, N_PERM)
+    null_max = np.nanmax(null, axis=0)
+    p_adj = (1 + np.sum(null_max >= best_abs - 1e-12)) / (N_PERM + 1)
+
+    row = {"userID": uid, "n_rows": n,
+           "best_feature": FEATURES[best_idx],
+           "best_rho": rho[best_idx],
+           "best_abs_rho": best_abs,
+           "p_adj": p_adj}
+    row.update(dict(zip(FEATURES, rho)))
+    rows.append(row)
+
+res = pd.DataFrame(rows)
+res["significant"] = res["p_adj"] < ALPHA
+res.to_csv("per_student_best_feature.csv", index=False)
+
+# ----------------- summary printout -----------------
+print(f"Students analysed: {len(res)}")
+print(f"Students with a significant best feature (p < {ALPHA}): "
+      f"{res['significant'].sum()}\n")
+summary = (res.groupby("best_feature")
+             .agg(n_students=("userID", "count"),
+                  n_significant=("significant", "sum"),
+                  mean_abs_rho=("best_abs_rho", "mean"))
+             .reindex(FEATURES).fillna(0))
+print(summary.round(3))
+
+# ----------------- visualization -----------------
+fig = plt.figure(figsize=(16, 7))
+gs = fig.add_gridspec(2, 2, width_ratios=[1, 1.1])
+
+# A: how often each feature is best
+axA = fig.add_subplot(gs[0, 0])
+sig = res[res["significant"]]["best_feature"].value_counts().reindex(FEATURES, fill_value=0)
+nonsig = res[~res["significant"]]["best_feature"].value_counts().reindex(FEATURES, fill_value=0)
+axA.bar(FEATURES, sig, label=f"significant (p<{ALPHA})")
+axA.bar(FEATURES, nonsig, bottom=sig, label="not significant", alpha=0.45)
+axA.set_ylabel("# students")
+axA.set_title("A. Best feature per student")
+axA.legend()
+axA.tick_params(axis="x", rotation=45)
+for lbl in axA.get_xticklabels():
+    lbl.set_ha("right")
+
+# B: strength of each feature across students
+axB = fig.add_subplot(gs[1, 0])
+data = [res[f].abs().dropna() for f in FEATURES]
+axB.boxplot(data)
+axB.set_xticks(range(1, len(FEATURES) + 1))
+axB.set_xticklabels(FEATURES, rotation=45, ha="right")
+axB.set_ylabel("|Spearman rho| with s")
+axB.set_title("B. Strength of each feature across students")
+
+# C: heatmap of rho, students x features
+axC = fig.add_subplot(gs[:, 1])
+order = res.sort_values(["best_feature", "best_abs_rho"], ascending=[True, False])
+cmap = plt.get_cmap("coolwarm").copy()
+cmap.set_bad("lightgray")              # gray = feature was constant for that student
+im = axC.imshow(np.ma.masked_invalid(order[FEATURES].to_numpy()),
+                aspect="auto", cmap=cmap, vmin=-1, vmax=1)
+axC.set_xticks(range(len(FEATURES)))
+axC.set_xticklabels(FEATURES, rotation=45, ha="right")
+axC.set_ylabel("students (grouped by best feature)")
+axC.set_yticks([])
+axC.set_title("C. Spearman rho between each feature and s")
+fig.colorbar(im, ax=axC, label="rho")
+
+plt.tight_layout()
+plt.savefig("per_student_best_feature.png", dpi=200)
+plt.show()
